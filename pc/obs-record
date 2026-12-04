@@ -36,11 +36,12 @@ BY_HAND_GAP = 2.1  # screenshots at least this far apart came from the AutoClip 
 SHOT_DIR = os.path.expanduser("~/Games/battlenet/drive_c/Program Files (x86)/World of Warcraft/_forever_/Screenshots")
 SCENE, GAME_LAYER, SCREEN_LAYER = "Game", "Game (HDR)", "Screen (ultrawide)"
 OBS_LOGS = os.path.expanduser("~/.config/obs-studio/logs")
-OBS_ARGS = ["obs", "--profile", "Recording", "--collection", "Recording",
+OBS_ARGS = ["obs", "--profile", "PC", "--collection", "PC",
             "--minimize-to-tray", "--disable-missing-files-check"]
 
 
 SOUNDS = "/usr/share/sounds/ocean/stereo"
+CLIP_CHIME = "completion-success"  # a clip saved by hand (Win + C, Alt + C); recordings use device-added / -removed. Automatic clips stay silent (Nov 29)
 
 
 def chime(name, wait=False):
@@ -76,6 +77,7 @@ class WS:
         if b" 101 " not in head.split(b"\r\n")[0]:
             raise ConnectionError("handshake refused")
         self.buf = head.split(b"\r\n\r\n", 1)[1]
+        self.events = []  # events that came in while request() waited for its answer (wait_event looks here first)
 
     def _read(self, n):
         while len(self.buf) < n:
@@ -120,8 +122,14 @@ class WS:
             m = self.recv()
             if m.get("op") == 7 and m["d"].get("requestId") == rtype:
                 return m["d"]
+            if m.get("op") == 5:
+                self.events.append(m["d"])
 
     def wait_event(self, etype, timeout):
+        for d in self.events:
+            if d.get("eventType") == etype:
+                self.events.remove(d)
+                return d.get("eventData") or {}
         self.s.settimeout(timeout)
         end = time.time() + timeout
         while time.time() < end:
@@ -151,8 +159,28 @@ def obs_running():
     return subprocess.run(["pgrep", "-x", "obs"], capture_output=True).returncode == 0
 
 
+OBS_SENTINELS = os.path.expanduser("~/.config/obs-studio/.sentinel")
+
+
+def forget_unclean_exit():
+    """OBS keeps a file run_<id> in .sentinel while it runs. One left over (the PC shut down with OBS in the
+    tray) makes the next start open a "Safe Mode?" window, and until that is answered instant replay stays off.
+    OBS 33 has no switch for it (--disable-shutdown-check is gone since OBS 32), so the leftovers are removed
+    here, right before obs-record starts OBS and only while no OBS runs. OBS started from its own menu entry
+    still asks."""
+    if obs_running():
+        return
+    for f in glob.glob(os.path.join(OBS_SENTINELS, "run_*")):
+        try:
+            if os.path.isfile(f) and not os.path.islink(f):
+                os.remove(f)
+        except OSError:
+            pass
+
+
 def start_obs(*flags):
-    subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--unit=obs-studio",
+    forget_unclean_exit()
+    subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--unit=app-com.obsproject.Studio",
                     *OBS_ARGS, *flags], check=False)
 
 
@@ -176,9 +204,60 @@ def buffer_active(ws):
     return ws.request("GetReplayBufferStatus")["responseData"]["outputActive"]
 
 
-def must_connect():
+WOW_SETUP = "PC"  # profile and scene collection for games on this PC (was "Recording" until Nov 29); "Retro" is the capture card's
+SWITCH_TIMEOUT = 15  # s: OBS answers a profile or scene collection switch when it is done (other requests: 3 s)
+
+
+def on_wow_setup(ws):
+    return (ws.request("GetProfileList")["responseData"]["currentProfileName"] == WOW_SETUP and
+            ws.request("GetSceneCollectionList")["responseData"]["currentSceneCollectionName"] == WOW_SETUP)
+
+
+def to_wow_setup(ws):
+    """OBS left open on another setup (Retro): switch it back to WoW's. Returns a connection on
+    WoW's setup, or None if it can't switch now (recording or streaming on the other setup)."""
+    if on_wow_setup(ws):
+        return ws
+    if (ws.request("GetRecordStatus")["responseData"]["outputActive"] or
+            ws.request("GetStreamStatus")["responseData"]["outputActive"]):
+        notify("OBS is recording or streaming on the Retro setup, so WoW's instant replay stays off. "
+               "Stop it, then Win + C turns it on.")
+        return None
     try:
-        return connect()
+        if buffer_active(ws):
+            ws.request("StopReplayBuffer")  # the other setup's replay; OBS can't switch profiles with it on
+            for _ in range(20):  # wait until it has really stopped (a switch while it runs is silently ignored)
+                time.sleep(0.5)
+                if not buffer_active(ws):
+                    break
+        ws.s.settimeout(SWITCH_TIMEOUT)
+        good, why = ok(ws.request("SetCurrentProfile", {"profileName": WOW_SETUP}))
+    except (OSError, ConnectionError, KeyError, ValueError) as e:  # OBS hung or closed mid-switch: a notice, not a traceback
+        good, why = False, e
+    if not good:
+        notify(f"Couldn't switch OBS back to the WoW setup ({why}), so WoW's instant replay stays off")
+        return None
+    time.sleep(1.5)
+    try:
+        ws = connect()
+        ws.s.settimeout(SWITCH_TIMEOUT)
+        ws.request("SetCurrentSceneCollection", {"sceneCollectionName": WOW_SETUP})
+        time.sleep(2)
+        ws = connect()
+        switched = on_wow_setup(ws)
+    except (OSError, ConnectionError, KeyError, ValueError):
+        switched = False
+    if not switched:  # audit Nov 29: never start the replay on a half-switched setup (WoW's clips would be refused)
+        notify("OBS didn't finish switching back to the WoW setup, so WoW's instant replay stays off. "
+               "Switch it by hand, then Win + C turns it on.")
+        return None
+    notify("OBS switched back to the WoW setup")
+    return ws
+
+
+def must_connect(events=0):
+    try:
+        return connect(events)
     except (OSError, ConnectionError, ValueError) as e:
         notify(f"Can't reach OBS ({e}). Open it from the tray.")
         sys.exit(1)
@@ -212,12 +291,12 @@ def toggle_record():
         notify("● Recording" if good else f"Couldn't start: {why}")
 
 
-def buffer_on(quiet=False):
-    """Returns True if instant replay was already running."""
+def buffer_on(quiet=False, wow=True):
+    """Returns True if instant replay was already running. wow=False (Win + C): keep whatever setup is open."""
     if not obs_running():
         start_obs("--startreplaybuffer")
         if wait_until(buffer_active):
-            notify("Instant replay on: Win + C saves the last 2 minutes")
+            notify("Instant replay on: Win + C saves the last 5 minutes")
             try:
                 set_layers(connect(), screen=False)
             except (OSError, ConnectionError, KeyError, ValueError):
@@ -226,12 +305,17 @@ def buffer_on(quiet=False):
             notify("OBS started but instant replay isn't on. Open it from the tray to see why.")
         return False
     ws = must_connect()
-    set_layers(ws, screen=False)  # a new game session starts on the game layer (follow may have left the screen on)
+    if wow:
+        ws = to_wow_setup(ws)
+        if ws is None:
+            return False
+    if on_wow_setup(ws):
+        set_layers(ws, screen=False)  # a new game session starts on the game layer (follow may have left the screen on)
     if buffer_active(ws):
         return True
     good, why = ok(ws.request("StartReplayBuffer"))
     if not quiet or not good:
-        notify("Instant replay on: Win + C saves the last 2 minutes" if good
+        notify("Instant replay on: Win + C saves the last 5 minutes" if good
                else f"Couldn't turn instant replay on: {why}")
     return False
 
@@ -250,6 +334,8 @@ def buffer_off():
     if not obs_running() or game_running():
         return
     ws = must_connect()
+    if not on_wow_setup(ws):
+        return  # Battle.net closed while OBS is on the Retro setup: leave that setup's replay alone (audit Nov 29)
     if buffer_active(ws):
         ws.request("StopReplayBuffer")
 
@@ -264,7 +350,10 @@ def save_replay(ws):
         ev = ws.wait_event("ReplayBufferSaved", 30)
     except (OSError, ConnectionError):
         ev = None
-    return (ev or {}).get("savedReplayPath")
+    path = (ev or {}).get("savedReplayPath")
+    if not path:  # the clip may still land where OBS records, under its "Replay ..." name
+        notify("OBS didn't say the clip was saved (30 s). If it comes, it's a \"Replay\" file in the recordings folder.")
+    return path
 
 
 def keep_clip(path):
@@ -280,12 +369,13 @@ def clip():
     if not obs_running():
         buffer_on()
         return
-    ws = connect(events=64)  # 64 = Outputs events (ReplayBufferSaved)
+    ws = must_connect(events=64)  # 64 = Outputs events (ReplayBufferSaved)
     if not buffer_active(ws):
-        buffer_on()
+        buffer_on(wow=False)
         return
     path = save_replay(ws)
     if path:
+        chime(CLIP_CHIME)
         notify(f"Clip saved: {keep_clip(path)}")
 
 
@@ -375,7 +465,14 @@ def auto():
     if not obs_running():
         notify("WoW asked for a clip, but OBS isn't running (Win + C turns instant replay on)")
         return
-    ws = connect(events=64)
+    try:
+        ws = connect(events=64)
+    except (OSError, ConnectionError, ValueError) as e:
+        notify(f"WoW asked for a clip, but OBS can't be reached ({e}): no clip")
+        return
+    if not on_wow_setup(ws):
+        notify("WoW asked for a clip, but OBS is on the Retro setup: no clip")
+        return
     if not buffer_active(ws):
         notify("WoW asked for a clip, but instant replay is off (Win + C turns it on)")
         return
@@ -383,6 +480,7 @@ def auto():
     if not path:
         return
     if by_hand:
+        chime(CLIP_CHIME)
         notify(f"Clip saved: {keep_clip(path)}")
         return
     os.makedirs(AUTO_DIR, exist_ok=True)
